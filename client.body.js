@@ -21,6 +21,8 @@ const DEFAULT_SETTINGS = {
   base: 'http://127.0.0.1:8188',
   llmSelection: '', // "provider|model"，来自 DSH 模型库；留空则用 DSH 当前会话模型
   selectedWorkflow: '', // 上次选择的工作流名，重开面板后自动恢复
+  lastPositive: '', // 上次输入的正面提示词，重开面板后恢复；不被工作流自带提示词覆盖
+  lastNegative: '', // 上次输入的负面提示词
   syncCanvas: '1', // '1' 开启与 ComfyUI 的画布双向同步，'0' 关闭
   libraryDir: '', // 图片库文件夹；留空用 Host 默认目录
   imageLimit: '0', // 图库显示张数；'0' = 不限制（显示全部）
@@ -32,14 +34,14 @@ const DEFAULT_PARAMS = {
   filenamePrefix: 'DSHDesk',
 }
 
-// 工作流自带 params 只能作为「未填写时的默认值」：
-// - 用户已经在生成页写过的正/负提示词，绝不能被工作流里的旧提示词覆盖；
+// 工作流自带 params 只能作为「技术参数默认值」：
+// - 正/负提示词始终用用户上次输入的（跨会话保存），绝不回填工作流自带的句子；
 // - 种子默认随机（-1），工作流保存的固定种子不能悄悄把随机模式改掉。
 function mergeWorkflowParams(prev, incoming) {
   if (!incoming || typeof incoming !== 'object') return prev
   const merged = { ...prev, ...incoming }
   for (const key of ['positive', 'negative']) {
-    if (String(prev[key] ?? '').trim() !== '') merged[key] = prev[key]
+    merged[key] = prev[key] ?? ''
   }
   const seedText = String(prev.seed ?? '').trim()
   const seedValue = Number(seedText)
@@ -670,7 +672,12 @@ function ComfyDeskPanel() {
   const [tab, setTab] = useState('generate')
   const [status, setStatus] = useState(null)
   const [models, setModels] = useState({ checkpoints: [], samplers: [], schedulers: [], loras: [] })
-  const [params, setParams] = useState({ ...DEFAULT_PARAMS })
+  // 提示词从上次绘制的输入恢复，不用工作流自带的句子。
+  const [params, setParams] = useState(() => ({
+    ...DEFAULT_PARAMS,
+    positive: settings.lastPositive ?? '',
+    negative: settings.lastNegative ?? '',
+  }))
   const [overrides, setOverrides] = useState({})
   const [workflow, setWorkflow] = useState(null)
   const [workflowName, setWorkflowName] = useState('')
@@ -740,16 +747,23 @@ function ComfyDeskPanel() {
         warning: data.warning ?? '',
       }
       setLlmCatalog(catalog)
+      const auto = selectionValue(catalog.default.provider, catalog.default.model)
+      const current = String(settings.llmSelection ?? '').trim()
+      // 记住的选择可能因模型库变化而失效；静默沿用只会在调用时报「模型调用失败」。
+      const stillValid = current === '' || catalog.groups.some((group) =>
+        (group.models ?? []).some((model) => selectionValue(group.provider, model.id) === current))
+      if (!stillValid) {
+        setMsg(auto ? `之前选择的模型已失效，已切换到 ${auto}` : '之前选择的模型已不在模型库中，请手动选择一个模型')
+      }
       setSettings((prev) => {
-        if (prev.llmSelection) return prev
-        const auto = selectionValue(catalog.default.provider, catalog.default.model)
+        if (stillValid && (String(prev.llmSelection ?? '').trim() || !auto)) return prev
         if (!auto) return prev
         const next = { ...prev, llmSelection: auto }
         writeSettings(next)
         return next
       })
     }).catch(() => {})
-  }, [call])
+  }, [call, settings.llmSelection])
 
   useEffect(() => {
     refreshStatus()
@@ -771,7 +785,21 @@ function ComfyDeskPanel() {
     return () => window.clearInterval(timer)
   }, [tab, promptId, call, refreshStatus, refreshHistory])
 
-  const updateParam = (key) => (event) => setParams((prev) => ({ ...prev, [key]: event.target.value }))
+  // 提示词改动即时写入本地设置：重开面板恢复的是你上次自己输入的提示词，不是工作流自带的。
+  const savePrompt = (key, value) => {
+    setParams((prev) => ({ ...prev, [key]: value }))
+    setSettings((prev) => {
+      const field = key === 'positive' ? 'lastPositive' : 'lastNegative'
+      if (String(prev[field] ?? '') === String(value)) return prev
+      const next = { ...prev, [field]: value }
+      writeSettings(next)
+      return next
+    })
+  }
+  const updateParam = (key) => (event) => {
+    if (key === 'positive' || key === 'negative') return savePrompt(key, event.target.value)
+    setParams((prev) => ({ ...prev, [key]: event.target.value }))
+  }
   const updateSetting = (key) => (event) => {
     setSettings((prev) => {
       const next = { ...prev, [key]: event.target.value }
@@ -799,7 +827,7 @@ function ComfyDeskPanel() {
         },
       })
       setPromptId(data.promptId)
-      setMsg(data.warnings?.length ? '已提交：' + data.warnings.join('；') : '已提交到 ComfyUI')
+      setMsg(data.warnings?.length ? '已提交到 ComfyUI（提示：' + data.warnings.join('；') + '）' : '已提交到 ComfyUI')
       window.setTimeout(() => { refreshHistory(); refreshStatus() }, 800)
     } catch (error) {
       setMsg('生成失败：' + error.message)
@@ -832,7 +860,7 @@ function ComfyDeskPanel() {
           model: model || undefined,
         },
       })
-      setParams((prev) => ({ ...prev, positive: data.prompt }))
+      savePrompt('positive', data.prompt)
       setMsg('AI 提示词已写入正向提示词框，可继续手动修改')
     } catch (error) {
       setMsg('AI 写提示词失败：' + error.message)
@@ -1192,6 +1220,7 @@ function ComfyDeskPanel() {
         h(StatusCards, { status, error: msg }),
         h('div', { className: 'ccd-card', style: { marginTop: 10 } },
           h('h4', null, '提示词'),
+          h('div', { className: 'ccd-hint' }, '自动保留你上次输入的提示词；切换工作流不会被自带的句子覆盖。'),
           h('textarea', {
             className: 'ccd-area', value: params.positive, onChange: updateParam('positive'),
             placeholder: '正向提示词：主体、外观、环境、光线、镜头、风格……',

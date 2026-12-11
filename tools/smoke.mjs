@@ -5,7 +5,7 @@ import path from 'node:path'
 import vm from 'node:vm'
 import { fileURLToPath } from 'node:url'
 
-import { buildTxt2Img, parseWorkflowDocument, describeMapping, applyOverrides, sanitizePrompt, extractCanvas } from '../lib/graph.js'
+import { buildTxt2Img, parseWorkflowDocument, describeMapping, applyOverrides, sanitizePrompt, extractCanvas, findSlots, extractParams } from '../lib/graph.js'
 import { progressOf, normalizeBase, collectImages, cpuUsagePercent } from '../lib/comfy.js'
 import { makeRoutes } from '../lib/routes.js'
 import { listWorkflows, readWorkflow, classifyWorkflow, pickWorkflow } from '../lib/workflows.js'
@@ -49,6 +49,7 @@ console.log('语法 OK: client.js')
   assert.ok(/selectedWorkflow: name/.test(source), '选择工作流必须写入 settings 持久化')
   assert.ok(/selectedWorkflow: '', \/\/ 上次选择的工作流名/.test(source), 'DEFAULT_SETTINGS 必须有 selectedWorkflow')
   assert.ok(/onWorkflowSelect\(remembered\)/.test(source), '重开面板必须自动恢复上次选择')
+  assert.ok(/之前选择的模型已失效/.test(source), '模型库变化时必须回退失效的模型选择')
   // 回归：切换工作流不能覆盖用户输入的提示词，种子必须保持随机。
   const mergeMatch = source.match(/function mergeWorkflowParams\(prev, incoming\) \{([\s\S]*?)\n\}/)
   assert.ok(mergeMatch, '必须定义 mergeWorkflowParams 保护生成页输入')
@@ -61,9 +62,12 @@ console.log('语法 OK: client.js')
   assert.equal(kept.negative, '低质量', '换工作流不能覆盖用户已输入的负面提示词')
   assert.equal(kept.seed, -1, '换工作流不能把随机种子改成工作流保存的固定种子')
   assert.equal(kept.steps, 30, '技术参数仍应由工作流回填')
-  const blank = mergeWorkflowParams({ positive: '', negative: '', seed: 42 }, { positive: 'workflow prompt', seed: 999 })
-  assert.equal(blank.positive, 'workflow prompt', '提示词为空时才回填工作流自带提示词')
+  const blank = mergeWorkflowParams({ positive: '', negative: '', seed: 42 }, { positive: 'workflow prompt', negative: 'workflow negative', seed: 999 })
+  assert.equal(blank.positive, '', '提示词为空也不回填工作流自带提示词：只保留上次自己输入的')
+  assert.equal(blank.negative, '', '负向提示词同理不回填工作流句子')
   assert.equal(blank.seed, 42, '用户明确固定的种子必须保留')
+  assert.ok(/lastPositive: ''/.test(source) && /positive: settings\.lastPositive \?\? ''/.test(source), '重开面板必须恢复上次输入的提示词')
+  assert.ok(/field = key === 'positive' \? 'lastPositive' : 'lastNegative'/.test(source), '输入提示词必须即时持久化')
   assert.ok(!/setParams\(\(prev\) => \(\{ \.\.\.prev, \.\.\.\(data\.params \?\? \{\}\) \}\)\)/.test(source), '工作流 params 不能直接整体覆盖')
   assert.ok(/seed: -1, batch: 1/.test(source), '默认种子必须为 -1（随机）')
   assert.ok(/onClick: \(\) => setParams\(\(prev\) => \(\{ \.\.\.prev, seed: -1 \}\)\)/.test(source), '必须提供一键恢复随机种子')
@@ -203,6 +207,91 @@ assert.equal(applied.prompt['5'].inputs.steps, 12)
 assert.equal(applied.prompt['5'].inputs.seed, 42)
 assert.equal(applied.prompt['7'].inputs.filename_prefix, 'test')
 console.log('参数覆盖 OK')
+
+// 回归：Qwen / MiniMax-H3 这类编码节点的提示词字段不叫 CLIPTextEncode.text，
+// 必须沿 sampler.positive 连线回溯并自动识别 inputs.prompt，否则 positive 会被静默丢弃。
+{
+  const customInfo = {
+    ...objectInfo,
+    TextEncodeQwenImage21: { input: { required: { prompt: [''], clip: ['CLIP'] } } },
+    MiniMaxH3ImageConditioning: { input: { required: { prompt: [''] } } },
+  }
+  const makeGraph = (positiveType) => ({
+    '1': { class_type: 'CheckpointLoaderSimple', inputs: { ckpt_name: 'model.safetensors' } },
+    '4': { class_type: 'EmptyLatentImage', inputs: { width: 1024, height: 1024, batch_size: 1 } },
+    '10': { class_type: positiveType, inputs: { prompt: '工作流原来的画面', clip: ['1', 1] } },
+    '11': { class_type: 'CLIPTextEncode', inputs: { text: 'blurry', clip: ['1', 1] } },
+    '5': {
+      class_type: 'KSampler',
+      inputs: {
+        seed: 1, steps: 20, cfg: 7, sampler_name: 'euler', scheduler: 'normal', denoise: 1,
+        model: ['1', 0], positive: ['10', 0], negative: ['11', 0], latent_image: ['4', 0],
+      },
+    },
+    '7': { class_type: 'SaveImage', inputs: { filename_prefix: 'test', images: ['5', 0] } },
+  })
+  for (const type of ['TextEncodeQwenImage21', 'MiniMaxH3ImageConditioning']) {
+    const graph = makeGraph(type)
+    const slots = findSlots(graph, customInfo)
+    assert.equal(slots.positive, '10', type + ' 的正向节点应沿 sampler 连线识别')
+    assert.equal(slots.positiveInput, 'prompt', type + ' 的提示词字段应为 prompt')
+    const mapping = describeMapping(graph, customInfo)
+    assert.ok(mapping.editable.some((item) => item.key === 'positive' && item.node === '10' && item.input === 'prompt'),
+      type + ' 的映射必须暴露 10.prompt')
+    assert.equal(extractParams(graph, customInfo).positive, '工作流原来的画面')
+    const overridden = applyOverrides(graph, { positive: '一张病理切片，H&E 染色' }, {}, customInfo)
+    assert.equal(overridden.prompt['10'].inputs.prompt, '一张病理切片，H&E 染色', type + ' 的 positive 必须写入')
+    assert.ok(overridden.applied.some((line) => line.includes('10.prompt')))
+    assert.equal(overridden.warnings.length, 0)
+    // 没有 object_info 时也要能靠节点里的字符串值推断字段。
+    const blind = applyOverrides(graph, { positive: '新提示词' })
+    assert.equal(blind.prompt['10'].inputs.prompt, '新提示词')
+  }
+  const invalidOverride = applyOverrides(makeGraph('TextEncodeQwenImage21'), {}, { '10.text': 'x' }, customInfo)
+  assert.ok(invalidOverride.warnings.some((line) => line.includes('节点 10 没有输入 text')), '写错的 override 必须回显警告')
+  console.log('自定义编码节点提示词 OK：Qwen / MiniMax-H3')
+}
+
+// 回归防护：分体采样器（SamplerCustomAdvanced）的 steps/cfg/seed 挂在采样器上游节点，必须能写入。
+{
+  const splitSampler = {
+    '1': { class_type: 'CheckpointLoaderSimple', inputs: { ckpt_name: 'm.safetensors' } },
+    '2': { class_type: 'CLIPTextEncode', inputs: { text: 'old prompt', clip: ['1', 1] } },
+    '4': { class_type: 'EmptyLatentImage', inputs: { width: 1024, height: 1024, batch_size: 1 } },
+    '10': { class_type: 'RandomNoise', inputs: { seed: 123 } },
+    '11': { class_type: 'BasicScheduler', inputs: { model: ['1', 0], steps: 20, denoise: 0.5, scheduler: 'normal' } },
+    '12': { class_type: 'CFGGuider', inputs: { model: ['1', 0], positive: ['2', 0], negative: ['2', 0], cfg: 3.5 } },
+    '13': { class_type: 'SamplerCustomAdvanced', inputs: {
+      noise: ['10', 0], guider: ['12', 0], sampler: ['14', 0], sigmas: ['11', 0], latent_image: ['4', 0],
+    } },
+    '14': { class_type: 'KSamplerSelect', inputs: { sampler_name: 'euler' } },
+    '15': { class_type: 'VAEDecode', inputs: { samples: ['13', 0], vae: ['1', 2] } },
+    '16': { class_type: 'SaveImage', inputs: { filename_prefix: 'test', images: ['15', 0] } },
+  }
+  const params = { steps: 30, cfg: 7, denoise: 0.8, seed: '42', sampler_name: 'dpmpp_2m' }
+  const applied = applyOverrides(splitSampler, params, {})
+  assert.equal(applied.prompt['11'].inputs.steps, 30, 'steps 应写入 BasicScheduler')
+  assert.equal(applied.prompt['11'].inputs.denoise, 0.8, 'denoise 应写入 BasicScheduler')
+  assert.equal(applied.prompt['10'].inputs.seed, 42, 'seed 应写入 RandomNoise')
+  assert.equal(applied.prompt['12'].inputs.cfg, 7, 'cfg 应写入 CFGGuider')
+  assert.equal(applied.prompt['14'].inputs.sampler_name, 'dpmpp_2m', 'sampler_name 应写入 KSamplerSelect')
+  assert.equal(applied.warnings.length, 0, '找到可写位置就不该报警告')
+  assert.ok(describeMapping(splitSampler).editable.some((item) => item.key === 'steps' && item.node === '11' && item.input === 'steps'),
+    '映射视图应暴露真实参数节点')
+
+  // 用户没改过（或只是默认随机种子）时，工作流即使没有可写输入也不该刷警告。
+  const noWritable = {
+    '1': { class_type: 'CheckpointLoaderSimple', inputs: { ckpt_name: 'm.safetensors' } },
+    '2': { class_type: 'CLIPTextEncode', inputs: { text: 'prompt', clip: ['1', 1] } },
+    '3': { class_type: 'KSampler', inputs: { model: ['1', 0], positive: ['2', 0], negative: ['2', 0], latent_image: ['1', 0] } },
+    '4': { class_type: 'SaveImage', inputs: { filename_prefix: 'test', images: ['3', 0] } },
+  }
+  const quiet = applyOverrides(noWritable, { steps: 28, cfg: 7, seed: '-1', denoise: 1 })
+  assert.equal(quiet.warnings.length, 0, '默认值不应刷「未生效」警告')
+  const changed = applyOverrides(noWritable, { steps: 40 })
+  assert.ok(changed.warnings.some((line) => line.includes('steps 未生效')), '用户改过的值写不进去才应提醒')
+  console.log('分体采样器参数写入 + 警告分级 OK')
+}
 
 const uiGraph = {
   nodes: [
@@ -419,6 +508,9 @@ console.log('工具函数 OK')
   assert.ok(/saveImage\(/.test(toolsSource), '必须调用 attachments.saveImage 生成图片引用')
   assert.ok(/images: refs/.test(toolsSource), 'draw 必须同时返回附件引用给对话')
   assert.ok(/\/api\/dsh-comfyui-desk\/view\?filename=/.test(toolsSource), 'draw 必须输出同源 markdown 图片地址（多版本兼容）')
+  assert.ok(/overrides: obj\('节点覆盖/.test(toolsSource), 'draw 必须支持 overrides 手动映射')
+  assert.ok(/applyOverrides\(cleaned\.prompt, args, args\.overrides \?\? \{\}, info\)/.test(toolsSource), 'draw 必须传 overrides 与 object_info')
+  assert.ok(/warnings\.push\(\.\.\.applied\.warnings, \.\.\.applied\.applied\)/.test(toolsSource), 'draw 必须回显参数是否生效，不能静默丢弃')
   // AI 自选工作流：未指定 workflowName 时自动按意图挑选，且工具描述要告知 AI 无需手动查列表。
   assert.ok(/async function resolveWorkflow\(/.test(toolsSource), '必须有自动挑选工作流的辅助函数')
   assert.ok(/function detectPurpose\(/.test(toolsSource), '必须能从画面描述识别用途（文生图/视频/放大等）')
@@ -463,7 +555,48 @@ console.log('工具函数 OK')
   // 显式指定模型优先于默认
   await writePromptWith(ctx, { idea: 'x', provider: 'p2', model: 'm2' })
   assert.equal(requests[1].provider, 'p2')
-  console.log('DSH 模型库 + 写提示词 OK')
+
+  // DSH 0.2.2 会把供应商错误变成 finish chunk（不抛异常），必须回显真实原因。
+  const makeCtx = (stream) => ({
+    get: (name) => {
+      if (name === 'llm') return { stream }
+      if (name === 'agentDefaultModel') return { currentSelection: () => ({ provider: 'p', model: 'm' }) }
+      return undefined
+    },
+  })
+  await assert.rejects(
+    () => writePromptWith(makeCtx(async function* () {
+      yield { type: 'finish', reason: { kind: 'error', failure: { code: 'PROVIDER_HTTP_ERROR', message: 'Provider API error: 401' } } }
+    }), { idea: 'x' }),
+    /Provider API error: 401/,
+    '供应商错误 finish 必须回显真实原因',
+  )
+  await assert.rejects(
+    () => writePromptWith(makeCtx(async function* () {
+      yield { type: 'reasoning-delta', text: '用户在想什么……' }
+      yield { type: 'finish', reason: { kind: 'max-tokens' } }
+    }), { idea: 'x' }),
+    /输出上限[\s\S]*思考内容/,
+    '只输出思考内容就超限必须给出明确提示',
+  )
+  // 忽略 system 字段的模型：第一次空流时把系统要求拼进用户消息重试一次。
+  const retryRequests = []
+  const retryPrompt = await writePromptWith(makeCtx(async function* (req) {
+    retryRequests.push(req)
+    if (retryRequests.length === 1) yield { type: 'finish', reason: { kind: 'stop' } }
+    else yield { type: 'text-delta', text: 'retry success' }
+  }), { idea: '一只猫' })
+  assert.equal(retryPrompt, 'retry success')
+  assert.equal(retryRequests.length, 2)
+  assert.equal(retryRequests[0].system !== undefined, true)
+  assert.equal(retryRequests[1].system, undefined, '重试时不应再带 system 字段')
+  assert.ok(retryRequests[1].messages[0].content[0].text.includes('提示词工程师'), '重试要把系统要求内联到用户消息')
+  // 少数适配器只发完整 block，不发 delta。
+  const blockPrompt = await writePromptWith(makeCtx(async function* () {
+    yield { type: 'block-end', block: { kind: 'text', text: 'from block' } }
+  }), { idea: 'x' })
+  assert.equal(blockPrompt, 'from block')
+  console.log('DSH 模型库 + 写提示词 OK（含错误回显/重试）')
 }
 
 try {
