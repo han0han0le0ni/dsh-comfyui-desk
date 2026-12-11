@@ -33,7 +33,7 @@
 - **本地图片库**：在「图片库」页填文件夹路径（或点「浏览…」选目录）后点「应用目录」，即显示该文件夹里的图片；可放大预览、下载、**单张删除**或**多选批量删除**、一键「打开文件夹」用系统资源管理器整理；路径会记住，重开面板自动恢复。留空则用默认目录 `~/Pictures/DSH-ComfyUI`。生成页点图片右上角「存」会把 ComfyUI 输出复制到当前图库目录
 - **AI 写提示词**：模型默认从 **DSH 模型库**下拉选择（按 provider 分组），默认沿用 DSH 当前会话模型；把中文想法交给它生成英文提示词并回填
 - **提示词记忆**：正/负提示词会被本地保存，**重开面板恢复的是你上次自己输入的提示词**，切换/载入工作流不会用工作流自带的句子覆盖你的输入；种子默认随机。模型库变化导致旧选择失效时会自动回退；供应商报错或只输出思考内容时会显示真实原因，不再只报「AI 没有返回提示词内容」
-- **工作流自动识别**：自动扫描本机 ComfyUI 的 `user/default/workflows` 目录，列出全部已保存工作流，选中即载入参数（提示词框为空时才回填工作流自带提示词，已有内容保持不变；种子始终按随机处理）；**上次选择会记住，重开面板自动恢复**；也支持手动载入其它 JSON
+- **工作流自动识别**：**按 ComfyUI Desktop 实例配置（按端口匹配 `comfy-procs/inst-*.json` 的 `installPath`）自动定位真正的工作流目录**，同时兼容 `--user-directory` / 常规 `user/default/workflows` 位置，只列本机保存的工作流。线上内置模板 / 云端 API 模板一律不纳入。ComfyUI Desktop 的 output 与 user 目录常在不同盘（例如 output 在 D、工作流在 E 盘安装目录），插件会自动对准，不再漏掉 H3 等工作流。选中即载入参数（提示词不回填工作流自带句子，保留你上次输入的；种子始终按随机处理）；**上次选择会记住，重开面板自动恢复**；也支持手动载入其它本地 JSON。若目录识别不准，可在配置里用 `workflowDirs` 显式指定
 - **工作流画布**：工作流页把 ComfyUI 原生节点图画出来——节点卡片按类别着色、贝塞尔曲线连线；**滚轮以鼠标为中心缩放、右键/中键/Shift+拖拽平移、拖节点标题栏移动、框选后 Delete 删除、节点内输入框改控件值后回车写入**；点节点定位到下方映射
 - **画布双向同步**：在 DSH 画布改节点位置/控件值/删节点，会写回磁盘工作流文件并**实时同步到 ComfyUI 画布**；在 ComfyUI 里点「保存工作流」后，DSH 画布会自动刷新（详见下文）
 - **工作流节点映射**：查看节点/连线/输入，直接改 `节点ID.输入名` 后生成
@@ -148,7 +148,11 @@ http://127.0.0.1:8787/api/dsh-comfyui-desk/history?limit=10
 
 ## 已知限制
 
-- 本机 ComfyUI 0.46 的 `/userdata/workflows` 返回 403，插件改为直接扫描磁盘目录（默认从 ComfyUI 的 `--output-directory` 推导出 `user/default/workflows`），因此仍能自动列出工作流。若你的 ComfyUI 装在非标准位置，可在 `cordis.patch.yml` 的 `dsh-comfyui-desk` 配置里加 `workflowDirs: ['D:/path/to/workflows']`。
+- 本机 ComfyUI 0.46 的 `/userdata/workflows` 返回 403，插件改为直接扫描磁盘目录。目录定位按以下顺序自动完成，覆盖绝大多数安装方式：
+  1. **ComfyUI Desktop**（Windows / macOS / Linux）：按当前端口读取 `<userData>/Comfy Desktop/comfy-procs/inst-*.json` 里的 `installPath`，从安装目录下 `ComfyUI/user/<用户>/workflows` 读取。output 与 user 分盘也不会认错。
+  2. 启动参数 `--user-directory` 或环境变量 `COMFYUI_USER_DIRECTORY` / `DSH_COMFYUI_WORKFLOWS`。
+  3. 从 `--output-directory` 反推，以及 `~/Documents/ComfyUI/user/default/workflows`、`~/ComfyUI/user/default/workflows` 两个默认位置。
+  以上都找不到时，可在 `cordis.patch.yml` 的 `dsh-comfyui-desk` 配置里加 `workflowDirs: ['D:/path/to/workflows']`（或设环境变量 `COMFYUI_USER_DIRECTORY` / `DSH_COMFYUI_WORKFLOWS`）。只要本机装了 ComfyUI、能访问其端口，别人克隆本插件后工作流会自动列出，无需改代码。
 - 画布格式工作流转换支持连线、静音节点和控件值；**被旁通（bypass）的节点不会自动重接连线**，会被跳过并在警告里说明。
 - 画布里的 `Note` / `Reroute` / `PrimitiveNode` 是纯界面节点，提交时会自动剔除（`Reroute` 会直通重连下游），并给出警告；同理，本机未安装的自定义节点也会被跳过，避免 ComfyUI 返回 `400 missing_node_type`。
 - 画布导出的 `widgets_values` 顺序可能与后端 schema 不同（例如 KSampler 在 seed 后多了 `control_after_generate`），转换时会按非连线输入重新对齐，确保 steps / cfg / 采样器等参数不串位。

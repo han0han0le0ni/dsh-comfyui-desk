@@ -901,7 +901,8 @@ window.__ModuleLoader__.load({
 		      const data = await call('/workflow-file?name=' + encodeURIComponent(name))
 		      setWorkflow({
 		        prompt: data.prompt, mapping: data.mapping, canvas: data.canvas,
-		        document: data.document, path: data.path, revision: data.revision,
+		        document: data.document, path: data.path, revision: data.revision, readonly: false,
+		        title: data.document?.title ?? '',
 		      })
 		      setWorkflowName(data.name ?? name)
 		      setSelectedNode('')
@@ -909,7 +910,7 @@ window.__ModuleLoader__.load({
 		      setOverrides({})
 		      setSyncRevision(data.revision ?? '')
 		      setCanvasKey((data.name ?? name) + ':' + (data.revision ?? ''))
-		      if (!quiet) setMsg(`已识别并载入 ${data.name ?? name}，共 ${data.mapping?.nodes?.length ?? 0} 个节点`)
+		      if (!quiet) setMsg(`已载入 ${data.name ?? name}，共 ${data.mapping?.nodes?.length ?? 0} 个节点`)
 		    } catch (error) {
 		      setMsg('载入工作流失败：' + error.message)
 		    }
@@ -921,6 +922,14 @@ window.__ModuleLoader__.load({
 		      setBridgeState({ installed: data.installed === true, version: data.version ?? '' })
 		    }).catch(() => {})
 		  }, [call])
+
+		  // 工作流下拉：只列 ComfyUI 本地保存的工作流（磁盘扫描），不含线上/内置模板。
+		  const workflowOptions = () => [
+		    h('option', { value: '' }, '（内置文生图模板）'),
+		    ...savedWorkflows.map((item) => h('option', {
+		      key: item.path || item.name, value: item.name,
+		    }, `${item.name} · ${item.nodeCount} 节点`)),
+		  ]
 
 		  const syncEnabled = settings.syncCanvas !== '0'
 		  const syncLabel = !workflow?.path ? null
@@ -1251,10 +1260,7 @@ window.__ModuleLoader__.load({
 		              className: 'ccd-select', value: selectedWorkflow,
 		              onChange: (event) => onWorkflowSelect(event.target.value),
 		            },
-		            h('option', { value: '' }, '（内置文生图模板）'),
-		            savedWorkflows.map((item) => h('option', {
-		              key: item.path || item.name, value: item.name,
-		            }, `${item.name} · ${item.nodeCount} 节点`)))),
+		            workflowOptions())),
 		          h('div', { className: 'ccd-hint' },
 		            workflowName
 		              ? `当前工作流：${workflowName}${params.checkpoint ? ' · 模型 ' + short(params.checkpoint, 28) : ''}`
@@ -1316,10 +1322,7 @@ window.__ModuleLoader__.load({
 		              className: 'ccd-select', value: selectedWorkflow,
 		              onChange: (event) => onWorkflowSelect(event.target.value),
 		            },
-		            h('option', { value: '' }, `（选择工作流，共 ${savedWorkflows.length} 个）`),
-		            savedWorkflows.map((item) => h('option', {
-		              key: item.path || item.name, value: item.name,
-		            }, `${item.name} · ${item.nodeCount} 节点`)))),
+		            workflowOptions())),
 		          h('div', { className: 'ccd-hint' },
 		            workflowInfo.warning || (workflowInfo.source === 'disk'
 		              ? `已自动扫描到 ${savedWorkflows.length} 个工作流（本机磁盘）`

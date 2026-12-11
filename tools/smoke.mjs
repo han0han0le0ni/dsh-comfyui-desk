@@ -32,7 +32,7 @@ console.log('语法 OK: client.js')
   const withPluginPrefix = new Function('path', match[1])
   assert.ok(/withBase\(withPluginPrefix\(path\)/.test(source), 'api() 必须用 withPluginPrefix 包裹 path')
   assert.ok(/h\('label', null, '工作流'\)/.test(source), '生成页必须把「模型」下拉换成「工作流」下拉')
-  assert.ok(/savedWorkflows\.map\(\(item\) => h\('option'/.test(source), '生成页工作流下拉必须列出已保存工作流')
+  assert.ok(/savedWorkflows\.map\(\(item\) => h\('option'/.test(source), '工作流下拉只列出本地保存的工作流')
   assert.ok(!/h\('label', null, '模型'\),\s*\n\s*h\('select'/.test(source), '生成页不应再有模型下拉')
   // 工作流画布 + 选择记忆回归
   assert.ok(/function WorkflowCanvas\(/.test(source), '必须定义 WorkflowCanvas 画布组件')
@@ -435,9 +435,102 @@ console.log('工具函数 OK')
   // 配置里 workflowDirs 为空数组时，必须回退自动推导，否则「找不到工作流」。
   const source = fs.readFileSync(path.join(ROOT, 'lib/workflows.js'), 'utf8')
   assert.ok(/configured && configured.length > 0/.test(source), '空数组 dirs 必须回退自动推导')
+  // ComfyUI Desktop：必须按实例配置的 installPath 定位真正的工作流目录（output 目录可能在别的盘）。
+  assert.ok(/comfy-procs/.test(source) && /installPath/.test(source), '必须读取 Desktop 实例配置的 installPath')
+  assert.ok(/'ComfyUI', 'user', user, 'workflows'/.test(source), '必须推导 installPath/ComfyUI/user/<user>/workflows')
+  // 跨平台：macOS 的 Application Support、Linux 的 XDG_CONFIG_HOME/.config 也要查，不能只认 Windows。
+  assert.ok(/Library', 'Application Support'/.test(source) && /XDG_CONFIG_HOME/.test(source) && /'\.config'/.test(source),
+    'Desktop 实例配置必须覆盖 Windows / macOS / Linux 三平台')
+  // 本机有 Desktop 实例配置时，扫描目录里必须包含其安装目录下的工作流目录。
+  {
+    let installPath = ''
+    try {
+      const appData = process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming')
+      const procDir = path.join(appData, 'Comfy Desktop', 'comfy-procs')
+      for (const name of fs.readdirSync(procDir)) {
+        if (!/^inst-.*\.json$/i.test(name)) continue
+        const raw = JSON.parse(fs.readFileSync(path.join(procDir, name), 'utf8'))
+        if (String(raw?.port ?? '') === '8188') { installPath = String(raw?.installPath ?? ''); break }
+      }
+    } catch { /* 非 Desktop 环境跳过 */ }
+    if (installPath) {
+      const { workflowDirs } = await import('../lib/workflows.js')
+      const dirs = await workflowDirs('http://127.0.0.1:8188')
+      const expected = path.join(installPath, 'ComfyUI', 'user', 'default', 'workflows')
+      assert.ok(dirs.some((d) => d.toLowerCase() === expected.toLowerCase()), 'Desktop 安装目录必须在扫描路径中')
+    }
+  }
   await assert.rejects(() => readWorkflow('http://127.0.0.1:8188', { dirs: [dir] }, path.join(os.tmpdir(), 'win.ini')))
   fs.rmSync(dir, { recursive: true, force: true })
   console.log('工作流自动识别 OK（含空数组 dirs 回退）')
+}
+
+// 跨平台 Desktop 定位：用临时 XDG_CONFIG_HOME 注入一个 Linux 风格的实例配置，
+// 验证按端口匹配 installPath、并从安装目录推导工作流目录（不依赖本机是否有 Desktop）。
+{
+  const os = await import('node:os')
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-comfyui-desktop-'))
+  const xdg = path.join(tmp, 'xdg')
+  const install = path.join(tmp, 'install')
+  const wfDir = path.join(install, 'ComfyUI', 'user', 'default', 'workflows')
+  fs.mkdirSync(path.join(xdg, 'Comfy Desktop', 'comfy-procs'), { recursive: true })
+  fs.mkdirSync(wfDir, { recursive: true })
+  fs.writeFileSync(path.join(xdg, 'Comfy Desktop', 'comfy-procs', 'inst-999.json'), JSON.stringify({ installPath: install, port: 18765 }))
+  fs.writeFileSync(path.join(wfDir, '注入工作流.json'), JSON.stringify({
+    nodes: [{ id: 1, type: 'CheckpointLoaderSimple', widgets_values: ['m.safetensors'] }], links: [],
+  }), 'utf8')
+  const prevXdg = process.env.XDG_CONFIG_HOME
+  try {
+    process.env.XDG_CONFIG_HOME = xdg
+    const { workflowDirs } = await import('../lib/workflows.js')
+    const dirs = await workflowDirs('http://127.0.0.1:18765')
+    assert.ok(dirs.some((d) => path.resolve(d) === path.resolve(wfDir)), 'Linux 风格实例配置的安装目录必须被定位')
+    // 端口不匹配时不能串台到这个虚构安装目录。
+    const other = await workflowDirs('http://127.0.0.1:18766')
+    assert.ok(!other.some((d) => path.resolve(d) === path.resolve(wfDir)), '端口不匹配时不能命中别人的安装目录')
+  } finally {
+    if (prevXdg === undefined) delete process.env.XDG_CONFIG_HOME
+    else process.env.XDG_CONFIG_HOME = prevXdg
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+  console.log('跨平台 Desktop 定位 OK（XDG_CONFIG_HOME + 端口匹配）')
+}
+
+// 只列本地工作流：即使 ComfyUI 的 /templates/index.json 返回模板，也不能并入列表。
+{
+  const http = await import('node:http')
+  const os = await import('node:os')
+  const index = [{ moduleName: 'default', templates: [
+    { name: 'image_z_image_turbo', title: 'Z-Image-Turbo: Text to Image', tags: [], models: [] },
+    { name: 'api_nano_banana_t2i', title: 'Nano Banana (API)', tags: [], models: [] },
+  ] }]
+  const server = http.createServer((req, res) => {
+    if (req.url === '/templates/index.json') {
+      res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(index))
+    } else {
+      res.writeHead(404); res.end('not found')
+    }
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const port = server.address().port
+  const base = 'http://127.0.0.1:' + port
+  try {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-comfyui-local-'))
+    fs.writeFileSync(path.join(dir, '我的文生图.json'), JSON.stringify({
+      nodes: [{ id: 1, type: 'CLIPTextEncode', widgets_values: ['hi'] }], links: [],
+    }), 'utf8')
+    const list = await listWorkflows(base, { dirs: [dir] })
+    assert.equal(list.items.length, 1, '只列出磁盘上本地保存的工作流，不并入任何线上模板')
+    assert.equal(list.items[0].name, '我的文生图')
+    const loaded = await readWorkflow(base, { dirs: [dir] }, '我的文生图')
+    assert.equal(loaded.path, path.join(dir, '我的文生图.json'), '读取只读本地文件，不走模板接口')
+    assert.equal(loaded.template, false)
+    await assert.rejects(() => readWorkflow(base, { dirs: [dir] }, 'image_z_image_turbo'), /找不到工作流/, '线上模板名不能被读取')
+    fs.rmSync(dir, { recursive: true, force: true })
+  } finally {
+    await new Promise((resolve) => server.close(resolve))
+  }
+  console.log('只列本地工作流 OK：线上模板不并入、不可读')
 }
 
 // 双向同步：画布改动写回 ComfyUI 原始 UI 文档，版本号随之变化供轮询发现。
